@@ -1,4 +1,4 @@
-# Drishti — AI Walking Companion for Blind and Low-Vision Users
+# Drishti : AI Walking Companion for Blind and Low-Vision Users
 
 Drishti is a safety-first AI walking companion. A phone camera worn on a chest
 strap or lanyard feeds frames in; short spoken guidance comes out. It warns
