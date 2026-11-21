@@ -11,7 +11,7 @@ Built for the **Meta Global AI Developer Hackathon** (Indie track, theme:
 
 
 > [!IMPORTANT]
-> Drishti **complements** a cane or guide dog — it never replaces one.
+> Drishti **complements** a cane or guide dog, it never replaces one.
 > It reports detections ("Vehicle on right, careful") and never claims a path
 > or crossing is safe.
 
