@@ -9,6 +9,16 @@ on:
 jobs:
   server:
     runs-on: ubuntu-latest
+    services:
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 5
     env:
       PYTHONPATH: .
       EMERGENCY_DRY_RUN: "true"
@@ -21,7 +31,15 @@ jobs:
           python-version: "3.12"
       - run: pip install -r server/requirements.txt
       - run: ruff check server
-      - run: python -m pytest server/tests -q
+      - name: Test server (MemoryBackend)
+        env:
+          REDIS_URL: ""
+        run: python -m pytest server/tests -q
+      - name: Test server (RedisBackend)
+        env:
+          REDIS_URL: "redis://localhost:6379/0"
+          REDIS_TIMEOUT_MS: "500"
+        run: python -m pytest server/tests -q
 
   web:
     runs-on: ubuntu-latest

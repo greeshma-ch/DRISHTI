@@ -9,16 +9,18 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import sqlite3
 import threading
 import time
 from pathlib import Path
 
 from .config import settings
+from .state_backend import get_state_backend
 
 logger = logging.getLogger(__name__)
 
-DB_PATH = Path("eval/rate_limits.sqlite")
+DB_PATH = Path(os.environ.get("RATE_LIMIT_DB_PATH", "eval/rate_limits.sqlite"))
 DB_PATH.parent.mkdir(parents=True, exist_ok=True)
 
 # Endpoint configs from settings
@@ -54,14 +56,17 @@ class RateLimiter:
 
     def __init__(self, db_path: Path | str = DB_PATH):
         self.db_path = Path(db_path)
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._conn: sqlite3.Connection | None = None
         self._init_db()
 
     def _init_db(self) -> None:
         """Initialize SQLite database with WAL mode and prune old entries."""
-        self._conn = sqlite3.connect(self.db_path, check_same_thread=False)
-        self._conn.execute("PRAGMA journal_mode=WAL")
+        self._conn = sqlite3.connect(self.db_path, check_same_thread=False, timeout=15.0)
+        try:
+            self._conn.execute("PRAGMA journal_mode=WAL")
+        except sqlite3.OperationalError as exc:
+            logger.warning("Rate limiter: WAL mode failed (%s); continuing with default mode", exc)
         self._conn.execute("PRAGMA synchronous=NORMAL")
         self._conn.execute("""
             CREATE TABLE IF NOT EXISTS rate_limits (
@@ -77,14 +82,16 @@ class RateLimiter:
         self._conn.commit()
 
         # Prune rows older than 24h
-        self._prune_old_entries()
+        try:
+            self._prune_old_entries()
+        except sqlite3.OperationalError as exc:
+            logger.warning("Rate limiter: prune skipped due to SQLite lock (%s)", exc)
 
     def _get_conn(self) -> sqlite3.Connection:
         """Get the shared connection."""
         if self._conn is None:
-            self._conn = sqlite3.connect(self.db_path, check_same_thread=False)
-            self._conn.execute("PRAGMA journal_mode=WAL")
-            self._conn.execute("PRAGMA synchronous=NORMAL")
+            self._init_db()
+        assert self._conn is not None
         return self._conn
 
     def _prune_old_entries(self) -> None:
@@ -99,12 +106,25 @@ class RateLimiter:
                 logger.info("Rate limiter: pruned %d entries older than 24h", deleted)
 
     async def _async_consume(self, user_id: str, endpoint: str, tokens_to_consume: int) -> tuple[bool, int]:
-        """Async version of consume - atomic read-modify-write using shared connection."""
+        """Async version of consume - uses Redis Lua script when available, else SQLite."""
+        if endpoint in EXEMPT_ENDPOINTS:
+            return True, 0
         config = ENDPOINT_CONFIG[endpoint]
-        burst = config["burst"]
-        rate = config["rate"]
+        burst = int(config["burst"])
+        rate = float(config["rate"])
         is_global = config.get("global", False)
         bucket_user_id = GLOBAL_USER_ID if is_global else user_id
+
+        backend = get_state_backend()
+        redis_res = await backend.rate_limit_consume(
+            f"rl:{bucket_user_id}:{endpoint}",
+            rate=rate,
+            burst=burst,
+            tokens_to_consume=tokens_to_consume,
+            dry_run=False,
+        )
+        if redis_res is not None:
+            return redis_res
 
         def _consume_atomic():
             with self._lock:
@@ -146,11 +166,24 @@ class RateLimiter:
 
     async def _async_check_limit(self, user_id: str, endpoint: str) -> tuple[bool, int]:
         """Async version of check_limit."""
+        if endpoint in EXEMPT_ENDPOINTS:
+            return True, 0
         config = ENDPOINT_CONFIG[endpoint]
-        burst = config["burst"]
-        rate = config["rate"]
+        burst = int(config["burst"])
+        rate = float(config["rate"])
         is_global = config.get("global", False)
         bucket_user_id = GLOBAL_USER_ID if is_global else user_id
+
+        backend = get_state_backend()
+        redis_res = await backend.rate_limit_consume(
+            f"rl:{bucket_user_id}:{endpoint}",
+            rate=rate,
+            burst=burst,
+            tokens_to_consume=1,
+            dry_run=True,
+        )
+        if redis_res is not None:
+            return redis_res
 
         def _check():
             with self._lock:
@@ -218,5 +251,7 @@ def get_rate_limiter() -> RateLimiter:
 def init_rate_limiter(db_path: Path | str = DB_PATH) -> RateLimiter:
     """Initialize the global rate limiter (called at app startup)."""
     global _rate_limiter
+    if _rate_limiter is not None:
+        _rate_limiter.close()
     _rate_limiter = RateLimiter(db_path)
     return _rate_limiter

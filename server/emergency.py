@@ -14,6 +14,7 @@ from pydantic import BaseModel, Field, field_validator
 
 from .auth import verify_emergency_token
 from .config import settings
+from .state_backend import get_state_backend
 
 logger = logging.getLogger(__name__)
 
@@ -63,7 +64,12 @@ class EmergencyResponse(BaseModel):
 
 
 def check_emergency_rate_limit(user_id: str) -> bool:
-    """Check if user_id is within 10/hour emergency limit."""
+    """Check if user_id is within 10/hour emergency limit (fails OPEN if Redis is down)."""
+    allowed = get_state_backend().emergency_allow(
+        user_id, _EMERGENCY_RATE_LIMIT, _EMERGENCY_WINDOW_SEC
+    )
+    if allowed is not None:
+        return allowed
     now = time.time()
     window_start = now - _EMERGENCY_WINDOW_SEC
     requests = _emergency_rate_limit[user_id]

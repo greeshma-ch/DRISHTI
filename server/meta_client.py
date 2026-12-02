@@ -16,6 +16,7 @@ from pydantic import BaseModel, Field, field_validator
 from .circuit_breaker import call_with_circuit_breaker
 from .config import settings
 from .phrases import build_phrase
+from .state_backend import get_state_backend
 
 logger = logging.getLogger(__name__)
 
@@ -27,12 +28,9 @@ _total_spend_usd: float = 0.0
 _spend_loaded: bool = False
 
 
-def _load_spend_total() -> float:
-    """Load total spend from eval/spend.jsonl into memory. Called once at startup."""
-    global _total_spend_usd, _spend_loaded
+def _read_spend_file_total() -> float:
+    """Read total spend directly from eval/spend.jsonl."""
     if not SPEND_LOG.exists():
-        _total_spend_usd = 0.0
-        _spend_loaded = True
         return 0.0
     total = 0.0
     try:
@@ -42,17 +40,27 @@ def _load_spend_total() -> float:
                 total += float(row.get("est_cost_usd", 0.0))
     except Exception:
         pass
-    _total_spend_usd = round(total, 6)
+    return round(total, 6)
+
+
+def _load_spend_total() -> float:
+    """Load total spend from eval/spend.jsonl into memory and seed Redis (SET NX)."""
+    global _total_spend_usd, _spend_loaded
+    file_total = _read_spend_file_total()
+    _total_spend_usd = file_total
     _spend_loaded = True
-    logger.info("Spend guard: loaded total $%.4f from %s", _total_spend_usd, SPEND_LOG)
+    get_state_backend().spend_seed(file_total)
+    if SPEND_LOG.exists():
+        logger.info("Spend guard: loaded total $%.4f from %s", _total_spend_usd, SPEND_LOG)
     return _total_spend_usd
 
 
 def get_total_spend(log_path: Path | None = None) -> float:
-    """Get current total spend (from in-memory running total)."""
+    """Get current total spend (from shared Redis total if available, else in-memory)."""
     if not _spend_loaded:
         _load_spend_total()
-    return _total_spend_usd
+    redis_total = get_state_backend().spend_get(_read_spend_file_total, _total_spend_usd)
+    return max(redis_total, _total_spend_usd)
 
 
 VALID_HAZARD_TYPES = {
@@ -317,6 +325,7 @@ def record_spend(
     with SPEND_LOG.open("a", encoding="utf-8") as f:
         f.write(json.dumps(record) + "\n")
     _total_spend_usd = round(_total_spend_usd + est_cost_usd, 6)
+    get_state_backend().spend_incr(est_cost_usd, _read_spend_file_total, _total_spend_usd)
 
 
 def parse_perception_response(
@@ -417,11 +426,8 @@ async def analyze_frame(
     """
     global _consecutive_parse_failures, _total_frames, _retry_frames, _reasoning_tokens_history
 
-    # Ensure spend total is loaded
-    if not _spend_loaded:
-        _load_spend_total()
-
-    current_spend = _total_spend_usd
+    # Ensure spend total is loaded and read shared total
+    current_spend = max(get_total_spend(), _total_spend_usd)
     now_ts = time.time()
 
     # Spend guard: block at $120 (unless FINAL_RUN)

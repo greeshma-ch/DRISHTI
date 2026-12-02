@@ -28,6 +28,10 @@ class Settings(BaseSettings):
     EMERGENCY_HMAC_SECRET: str = ""
     EMERGENCY_DRY_RUN: bool = True
 
+    # Shared state backend (empty = in-process MemoryBackend)
+    REDIS_URL: str = ""
+    REDIS_TIMEOUT_MS: float = 80.0
+
     model_config = {"env_file": ".env", "env_file_encoding": "utf-8"}
 
     def __init__(self, **kwargs):
