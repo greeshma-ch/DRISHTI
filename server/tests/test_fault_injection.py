@@ -75,6 +75,10 @@ def reset_all():
     reset_circuit_breaker()
     mc._total_spend_usd = 0.0
     mc._spend_loaded = False
+    from server.rate_limiter import get_rate_limiter
+    get_rate_limiter().close()
+    if rl_db.exists():
+        rl_db.unlink()
 
 
 @pytest.fixture(autouse=True)

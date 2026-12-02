@@ -119,6 +119,22 @@ cp .env.example .env
 PYTHONPATH=. uvicorn server.app:app --reload --host 0.0.0.0 --port 8000
 ```
 
+#### Optional: Shared Redis state (multi-worker)
+
+By default (`REDIS_URL=` empty), the server uses an in-process `MemoryBackend`
+(SQLite rate limiter + in-memory circuit breaker and spend cache). To share
+rate limits, circuit breaker state, spend totals, and emergency caps across
+multiple workers:
+
+```bash
+docker compose up -d redis
+```
+
+Set `REDIS_URL=redis://localhost:6379/0` in `.env` before starting uvicorn.
+Redis calls use 80 ms connect/read timeouts with no retries on the hot path; if
+Redis is unreachable, the server logs once per 30 s, backs off for 5 s, and
+falls back to `MemoryBackend` (emergency rate limits fail open).
+
 ### 3. Start the web app
 
 ```bash

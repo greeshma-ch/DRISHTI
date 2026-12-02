@@ -1,8 +1,7 @@
 """Circuit Breaker for Meta API calls (P4).
 
-Single-worker assumption: this module uses module-level state protected by asyncio.Lock.
-In a multi-worker deployment (e.g., gunicorn with multiple workers), each worker would have
-its own circuit breaker state. For the current single-worker FastAPI deployment, this is safe.
+Delegates state to StateBackend (RedisBackend when REDIS_URL is configured,
+MemoryBackend otherwise).
 """
 
 from __future__ import annotations
@@ -15,22 +14,9 @@ from typing import Any
 import httpx
 
 from .config import settings
+from .state_backend import get_state_backend
 
 logger = logging.getLogger(__name__)
-
-# Module-level state (single-worker assumption documented above)
-_circuit_state: str = "closed"  # "closed" | "open" | "half-open"
-_failure_count: int = 0
-_last_failure_time: float = 0.0
-_lock: asyncio.Lock | None = None
-
-
-def _get_lock() -> asyncio.Lock:
-    global _lock
-    if _lock is None:
-        _lock = asyncio.Lock()
-    return _lock
-
 
 # Config from settings
 _OPEN_THRESHOLD = settings.CIRCUIT_BREAKER_THRESHOLD  # 3
@@ -65,19 +51,6 @@ def _is_retryable_error(exc: Exception) -> bool:
     return False
 
 
-async def _check_and_update_state() -> str:
-    """Check circuit state and transition if needed. Returns current state."""
-    global _circuit_state, _failure_count, _last_failure_time
-    async with _get_lock():
-        now = time.time()
-        if _circuit_state == "open":
-            if now - _last_failure_time >= _OPEN_DURATION:
-                _circuit_state = "half-open"
-                logger.info("Circuit breaker: transitioning to half-open")
-            return _circuit_state
-        return _circuit_state
-
-
 async def call_with_circuit_breaker(coro, timeout: float | None = None) -> Any:
     """Execute a coroutine with circuit breaker protection.
 
@@ -87,83 +60,64 @@ async def call_with_circuit_breaker(coro, timeout: float | None = None) -> Any:
 
     Returns:
         Result from coro, or DEGRADED_RESULT dict if circuit is open/half-open fails
-
-    Failures counted: timeouts, connection errors, Meta 5xx, Meta 429
-    Valid response with no hazards = success (resets failure count)
-
-    Circuit breaker behavior:
-    - Closed: execute coroutine, on success return result, on failure increment count and re-raise
-    - Half-open: execute coroutine, on success close circuit, on failure open circuit and return degraded
-    - Open: return degraded immediately
     """
-    global _circuit_state, _failure_count, _last_failure_time
-
     if timeout is None:
         timeout = _TIMEOUT
 
-    # Check state first
-    state = await _check_and_update_state()
-    if state == "open":
+    backend = get_state_backend()
+    state, permitted = await backend.cb_before_call(
+        _OPEN_THRESHOLD, _OPEN_DURATION, lambda: time.time()
+    )
+    if not permitted:
         if hasattr(coro, "close"):
             coro.close()
         logger.warning("Circuit breaker: open, returning degraded result immediately")
         return DEGRADED_RESULT
 
+    was_half_open = state == "half-open"
+
     try:
-        # Run with timeout
         result = await asyncio.wait_for(coro, timeout=timeout)
-        # Success - reset failure count and close circuit if half-open
-        async with _get_lock():
-            if _circuit_state == "half-open":
-                _circuit_state = "closed"
-                _failure_count = 0
-                logger.info("Circuit breaker: closed after successful half-open call")
-            elif _circuit_state == "closed":
-                _failure_count = 0
+        await backend.cb_record_success(was_half_open)
         return result
     except TimeoutError:
         logger.warning("Circuit breaker: call timed out after %.1fs", timeout)
-        async with _get_lock():
-            _failure_count += 1
-            _last_failure_time = time.time()
-            logger.warning("Circuit breaker: failure %d/%d", _failure_count, _OPEN_THRESHOLD)
-            if _failure_count >= _OPEN_THRESHOLD:
-                _circuit_state = "open"
-                logger.error("Circuit breaker: OPEN after %d failures, will retry after %.1fs", _failure_count, _OPEN_DURATION)
-                return DEGRADED_RESULT
-        # Re-raise when circuit is still closed
+        failures, opened_now = await backend.cb_record_failure(
+            was_half_open, _OPEN_THRESHOLD, _OPEN_DURATION, lambda: time.time()
+        )
+        logger.warning("Circuit breaker: failure %d/%d", failures, _OPEN_THRESHOLD)
+        if opened_now:
+            logger.error(
+                "Circuit breaker: OPEN after %d failures, will retry after %.1fs",
+                failures,
+                _OPEN_DURATION,
+            )
+            return DEGRADED_RESULT
         raise
     except Exception as exc:
-        # Only count retryable errors as failures
         if _is_retryable_error(exc):
             logger.warning("Circuit breaker: call failed (%s): %s", type(exc).__name__, exc)
-            async with _get_lock():
-                _failure_count += 1
-                _last_failure_time = time.time()
-                logger.warning("Circuit breaker: failure %d/%d", _failure_count, _OPEN_THRESHOLD)
-                if _failure_count >= _OPEN_THRESHOLD:
-                    _circuit_state = "open"
-                    logger.error("Circuit breaker: OPEN after %d failures, will retry after %.1fs", _failure_count, _OPEN_DURATION)
-                    return DEGRADED_RESULT
-        # Re-raise for non-retryable errors (like JSONDecodeError) or when circuit still closed
+            failures, opened_now = await backend.cb_record_failure(
+                was_half_open, _OPEN_THRESHOLD, _OPEN_DURATION, lambda: time.time()
+            )
+            logger.warning("Circuit breaker: failure %d/%d", failures, _OPEN_THRESHOLD)
+            if opened_now:
+                logger.error(
+                    "Circuit breaker: OPEN after %d failures, will retry after %.1fs",
+                    failures,
+                    _OPEN_DURATION,
+                )
+                return DEGRADED_RESULT
         raise
 
 
 def get_circuit_state() -> dict[str, Any]:
     """Get current circuit breaker state for debugging/status."""
-    return {
-        "state": _circuit_state,
-        "failure_count": _failure_count,
-        "threshold": _OPEN_THRESHOLD,
-        "open_duration_sec": _OPEN_DURATION,
-        "timeout_sec": _TIMEOUT,
-    }
+    return get_state_backend().cb_get_state_sync(
+        _OPEN_THRESHOLD, _OPEN_DURATION, _TIMEOUT
+    )
 
 
 def reset_circuit_breaker() -> None:
     """Reset circuit breaker to closed state (for testing)."""
-    global _circuit_state, _failure_count, _last_failure_time, _lock
-    _circuit_state = "closed"
-    _failure_count = 0
-    _last_failure_time = 0.0
-    _lock = None
+    get_state_backend().cb_reset()

@@ -211,6 +211,17 @@ Throttle levels are defined in AGENTS.md (warn $60, throttle $90, block dev call
       - Resolved all `ruff` import order and line length rules across `server/` with `ignore = ["E501"]` in `server/pyproject.toml`.
       - Ran full local verification matching CI: 107 server tests passed, 204 web tests passed (311 total, 100%), linting, typechecking, and production build 100% clean.
 
+  - **Shared Redis State (`redis-state` branch)**:
+    - Added `server/state_backend.py` (`StateBackend` protocol with `MemoryBackend` and `RedisBackend`), `REDIS_URL` in `server/config.py`, and initialization in `server/app.py`.
+    - `RedisBackend` enforces 80 ms connect/read timeouts with no retries on the hot path; on any Redis error or timeout it logs once per 30 s, skips Redis for 5 s (health backoff), and falls back to `MemoryBackend`.
+    - `server/rate_limiter.py`: token bucket implemented as one atomic Lua script on `rl:{user}:{endpoint}` using `redis.call('TIME')` inside Lua (no worker-side timestamps).
+    - `server/circuit_breaker.py`: Redis failure counter with TTL, `cb:open` set with `NX EX 30`, and `cb:half_open_lock` set with `NX EX 10`.
+    - `server/meta_client.py`: `eval/spend.jsonl` remains the durable source; `spend:total_usd` seeded with `SET NX` at startup and reseeded from `eval/spend.jsonl` if missing at read time.
+    - `server/emergency.py`: emergency endpoints remain exempt from the general limiter; per-user 10/hr cap backed by Redis fails OPEN if Redis is unavailable.
+    - Added `docker-compose.yml` (`redis:7-alpine`, `appendonly yes`, healthcheck), `REDIS_URL=` in `.env.example`, README section, and Redis service + dual-backend test runs in `.github/workflows/ci.yml`.
+    - Added `server/tests/test_redis_state.py` (7 fakeredis/lupa + hanging-socket backoff tests) and `scripts/prove_shared_limits.py` with measured results in `docs/redis-evidence.md`.
+    - Verified 114/114 server tests on `MemoryBackend`, 114/114 server tests on `RedisBackend` (local Redis 7.0.15), and `ruff check` clean.
+
 - Next: P5 Navigation, P6 Phase (b) Profile & contacts
 - Blockers: None
 

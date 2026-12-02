@@ -15,6 +15,7 @@ from .config import settings
 from .emergency import router as emergency_router
 from .meta_client import analyze_frame, get_perception_stats, get_total_spend, load_prices
 from .rate_limiter import RateLimiter, get_rate_limiter, init_rate_limiter
+from .state_backend import init_state_backend
 from .telegram_link import router as telegram_router
 
 # Configure logging
@@ -45,9 +46,10 @@ SPEND_LOG = Path("eval/spend.jsonl")
 
 @app.on_event("startup")
 async def startup_event() -> None:
-    """Initialize rate limiter and load spend total on startup."""
+    """Initialize state backend, rate limiter, and load spend total on startup."""
+    init_state_backend()
     init_rate_limiter()
-    # Load spend total into memory (meta_client.get_total_spend does this lazily)
+    # Load spend total into memory and seed Redis (SET NX) if configured
     get_total_spend()
 
 
