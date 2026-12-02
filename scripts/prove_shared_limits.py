@@ -1,14 +1,15 @@
 """Prove shared multi-worker limits, circuit breaker visibility, and measure /frame latency.
 
 Starts two real uvicorn workers (ports 8001 and 8002) plus a local mock Meta HTTP
-server, runs 40 alternating /frame requests and circuit-breaker fault injection
-with REDIS_URL empty vs REDIS_URL=redis://localhost:6379/0, runs a 100-request
-latency benchmark (MemoryBackend, local Redis, and hanging Redis-down backoff),
-and writes measured results to docs/redis-evidence.md.
+server, sends 40 concurrent alternating /frame requests (failing if elapsed > 1.0 s)
+and circuit-breaker fault injection with REDIS_URL empty vs REDIS_URL=redis://localhost:6379/0,
+runs a 100-request latency benchmark (MemoryBackend, local Redis, and hanging Redis-down
+backoff), and writes measured results to docs/redis-evidence.md.
 """
 
 from __future__ import annotations
 
+import asyncio
 import datetime
 import json
 import os
@@ -17,10 +18,12 @@ import socket
 import statistics
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from typing import TextIO
 
 import httpx
 import redis
@@ -73,14 +76,24 @@ class _MockMetaHandler(BaseHTTPRequestHandler):
         return
 
 
-def _wait_ready(url: str, proc: subprocess.Popen[bytes] | None = None, timeout_s: float = 30.0) -> None:
+def _tail_log(log_path: Path, lines: int = 40) -> str:
+    if not log_path.exists():
+        return "<no log file>"
+    text = log_path.read_text(encoding="utf-8", errors="replace").splitlines()
+    return "\n".join(text[-lines:]) if text else "<empty log>"
+
+
+def _wait_ready(
+    url: str, proc: subprocess.Popen[bytes], log_path: Path, timeout_s: float = 30.0
+) -> None:
     deadline = time.monotonic() + timeout_s
     with httpx.Client(timeout=1.0, trust_env=False) as client:
         while time.monotonic() < deadline:
-            if proc is not None and proc.poll() is not None:
-                out = (proc.stdout.read() if proc.stdout else b"").decode(errors="replace")
-                err = (proc.stderr.read() if proc.stderr else b"").decode(errors="replace")
-                raise RuntimeError(f"Worker at {url} exited early ({proc.returncode}): {out}\n{err}")
+            if proc.poll() is not None:
+                tail = _tail_log(log_path)
+                raise RuntimeError(
+                    f"Worker at {url} exited early (code {proc.returncode}). Log tail ({log_path}):\n{tail}"
+                )
             try:
                 r = client.get(f"{url}/health")
                 if r.status_code == 200:
@@ -89,21 +102,26 @@ def _wait_ready(url: str, proc: subprocess.Popen[bytes] | None = None, timeout_s
                 time.sleep(0.2)
                 continue
             time.sleep(0.2)
-    if proc is not None:
-        proc.terminate()
-        try:
-            out_b, err_b = proc.communicate(timeout=3)
-        except subprocess.TimeoutExpired:
-            out_b, err_b = b"", b""
-        raise RuntimeError(
-            f"Worker at {url} did not become ready within {timeout_s}s.\nSTDOUT: {out_b.decode(errors='replace')}\nSTDERR: {err_b.decode(errors='replace')}"
-        )
-    raise RuntimeError(f"Worker at {url} did not become ready within {timeout_s}s")
+    tail = _tail_log(log_path)
+    raise RuntimeError(f"Worker at {url} did not become ready within {timeout_s}s. Log tail ({log_path}):\n{tail}")
+
+
+def _wait_ports_free(ports: tuple[int, ...], timeout_s: float = 15.0) -> None:
+    deadline = time.monotonic() + timeout_s
+    for port in ports:
+        while time.monotonic() < deadline:
+            try:
+                with socket.create_connection(("127.0.0.1", port), timeout=0.2):
+                    time.sleep(0.1)
+            except OSError:
+                break
+        else:
+            raise RuntimeError(f"Port {port} remained in use after {timeout_s}s")
 
 
 def _start_worker(
-    port: int, redis_url: str, meta_url: str, rate_limit_db: str | None = None
-) -> subprocess.Popen[bytes]:
+    port: int, redis_url: str, meta_url: str, rate_limit_db: str
+) -> tuple[subprocess.Popen[bytes], Path, TextIO]:
     env = os.environ.copy()
     for proxy_var in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"):
         env.pop(proxy_var, None)
@@ -113,9 +131,11 @@ def _start_worker(
     env["MODEL_API_KEY"] = "test-key"
     env["EMERGENCY_DRY_RUN"] = "true"
     env["EMERGENCY_HMAC_SECRET"] = "prove-secret"
-    if rate_limit_db:
-        env["RATE_LIMIT_DB_PATH"] = rate_limit_db
-    return subprocess.Popen(
+    env["RATE_LIMIT_DB_PATH"] = rate_limit_db
+
+    log_path = Path(tempfile.gettempdir()) / f"drishti_worker_{port}.log"
+    log_fh = log_path.open("w", encoding="utf-8")
+    proc = subprocess.Popen(
         [
             sys.executable,
             "-m",
@@ -129,18 +149,52 @@ def _start_worker(
             "warning",
         ],
         env=env,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
+        stdout=log_fh,
+        stderr=subprocess.STDOUT,
     )
+    return proc, log_path, log_fh
 
 
-def _stop_worker(proc: subprocess.Popen[bytes]) -> None:
-    proc.terminate()
-    try:
-        proc.wait(timeout=5)
-    except subprocess.TimeoutExpired:
-        proc.kill()
-        proc.wait(timeout=5)
+def _stop_worker(proc: subprocess.Popen[bytes] | None, log_fh: TextIO | None) -> None:
+    if proc is not None:
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=5)
+    if log_fh is not None:
+        log_fh.close()
+
+
+def _cleanup_db_files(db_path: str) -> None:
+    for suffix in ("", "-wal", "-shm"):
+        p = Path(f"{db_path}{suffix}")
+        if p.exists():
+            try:
+                p.unlink()
+            except OSError:
+                pass
+
+
+async def _send_40_concurrent(user_id: str) -> tuple[int, int, float]:
+    t0 = time.perf_counter()
+    async with httpx.AsyncClient(timeout=5.0, trust_env=False) as client:
+        async def _one(i: int) -> int:
+            port = 8001 if i % 2 == 0 else 8002
+            resp = await client.post(
+                f"http://127.0.0.1:{port}/frame",
+                headers={"X-User-Id": user_id},
+                files={"file": ("f.jpg", b"\xff\xd8\xff\xe0dummy", "image/jpeg")},
+                data={"timestamp": str(time.time()), "lang": "en"},
+            )
+            return resp.status_code
+
+        statuses = await asyncio.gather(*[_one(i) for i in range(40)])
+    elapsed_s = round(time.perf_counter() - t0, 3)
+    admitted = sum(1 for s in statuses if s == 200)
+    rejected = sum(1 for s in statuses if s == 429)
+    return admitted, rejected, elapsed_s
 
 
 def _run_dual_worker_probe(redis_url: str, meta_url: str) -> dict[str, object]:
@@ -148,50 +202,41 @@ def _run_dual_worker_probe(redis_url: str, meta_url: str) -> dict[str, object]:
         r = redis.Redis.from_url(redis_url, decode_responses=True)
         r.flushdb()
         r.close()
-    else:
-        for suffix in ("", "-wal", "-shm"):
-            p = Path(f"eval/rate_limits.sqlite{suffix}")
-            if p.exists():
-                try:
-                    p.unlink()
-                except OSError:
-                    pass
+
+    db1 = str(Path(tempfile.gettempdir()) / "drishti_rl_w1.sqlite")
+    db2 = str(Path(tempfile.gettempdir()) / "drishti_rl_w2.sqlite")
+    _cleanup_db_files(db1)
+    _cleanup_db_files(db2)
 
     _MockMetaState.fail_mode = False
-    db1 = None if redis_url else "eval/rate_limits_w1.sqlite"
-    db2 = None if redis_url else "eval/rate_limits_w2.sqlite"
-    for p_str in (db1, db2):
-        if p_str:
-            for suffix in ("", "-wal", "-shm"):
-                p = Path(f"{p_str}{suffix}")
-                if p.exists():
-                    try:
-                        p.unlink()
-                    except OSError:
-                        pass
-    w1 = _start_worker(8001, redis_url, meta_url, rate_limit_db=db1)
-    w2 = _start_worker(8002, redis_url, meta_url, rate_limit_db=db2)
-    try:
-        _wait_ready("http://127.0.0.1:8001", w1)
-        _wait_ready("http://127.0.0.1:8002", w2)
+    _wait_ports_free((8001, 8002))
 
-        admitted = 0
-        rejected = 0
-        t0 = time.perf_counter()
-        with httpx.Client(timeout=5.0, trust_env=False) as client:
-            for i in range(40):
-                port = 8001 if i % 2 == 0 else 8002
-                resp = client.post(
+    w1: subprocess.Popen[bytes] | None = None
+    w2: subprocess.Popen[bytes] | None = None
+    fh1: TextIO | None = None
+    fh2: TextIO | None = None
+    try:
+        w1, log1, fh1 = _start_worker(8001, redis_url, meta_url, db1)
+        _wait_ready("http://127.0.0.1:8001", w1, log1)
+
+        w2, log2, fh2 = _start_worker(8002, redis_url, meta_url, db2)
+        _wait_ready("http://127.0.0.1:8002", w2, log2)
+
+        # Warm async Redis connection pool and Lua script on each worker before the burst
+        with httpx.Client(timeout=5.0, trust_env=False) as warm_client:
+            for port in (8001, 8002):
+                warm_client.post(
                     f"http://127.0.0.1:{port}/frame",
-                    headers={"X-User-Id": "shared-proof-user"},
+                    headers={"X-User-Id": f"warmup-{port}"},
                     files={"file": ("f.jpg", b"\xff\xd8\xff\xe0dummy", "image/jpeg")},
                     data={"timestamp": str(time.time()), "lang": "en"},
                 )
-                if resp.status_code == 200:
-                    admitted += 1
-                elif resp.status_code == 429:
-                    rejected += 1
-        elapsed_s = round(time.perf_counter() - t0, 2)
+
+        admitted, rejected, elapsed_s = asyncio.run(_send_40_concurrent("shared-proof-user"))
+        if elapsed_s > 1.0:
+            raise RuntimeError(
+                f"40 concurrent requests took {elapsed_s}s (> 1.0s); not a valid burst (admitted={admitted})"
+            )
 
         # Open circuit breaker on worker A (8001) using 3 injected Meta 500s
         _MockMetaState.fail_mode = True
@@ -227,8 +272,11 @@ def _run_dual_worker_probe(redis_url: str, meta_url: str) -> dict[str, object]:
         }
     finally:
         _MockMetaState.fail_mode = False
-        _stop_worker(w1)
-        _stop_worker(w2)
+        _stop_worker(w1, fh1)
+        _stop_worker(w2, fh2)
+        _wait_ports_free((8001, 8002))
+        _cleanup_db_files(db1)
+        _cleanup_db_files(db2)
 
 
 def _measure_100_requests(redis_url: str, meta_url: str) -> dict[str, float]:
@@ -240,13 +288,18 @@ def _measure_100_requests(redis_url: str, meta_url: str) -> dict[str, float]:
         except redis.RedisError as exc:
             print(f"Skipping flushdb: {exc}")
 
+    db1 = str(Path(tempfile.gettempdir()) / "drishti_rl_bench.sqlite")
+    _cleanup_db_files(db1)
     _MockMetaState.fail_mode = False
-    w1 = _start_worker(8001, redis_url, meta_url)
+    _wait_ports_free((8001,))
+
+    w1: subprocess.Popen[bytes] | None = None
+    fh1: TextIO | None = None
     try:
-        _wait_ready("http://127.0.0.1:8001", w1)
+        w1, log1, fh1 = _start_worker(8001, redis_url, meta_url, db1)
+        _wait_ready("http://127.0.0.1:8001", w1, log1)
         latencies: list[float] = []
         with httpx.Client(timeout=5.0, trust_env=False) as client:
-            # Warmup request
             client.post(
                 "http://127.0.0.1:8001/frame",
                 headers={"X-User-Id": "bench-warmup"},
@@ -266,10 +319,12 @@ def _measure_100_requests(redis_url: str, meta_url: str) -> dict[str, float]:
 
         s = sorted(latencies)
         p50 = round(statistics.median(s), 2)
-        p95 = round(s[94], 2)  # 95th percentile of 100 sorted samples (0-indexed 94)
+        p95 = round(s[94], 2)
         return {"p50_ms": p50, "p95_ms": p95}
     finally:
-        _stop_worker(w1)
+        _stop_worker(w1, fh1)
+        _wait_ports_free((8001,))
+        _cleanup_db_files(db1)
 
 
 def _start_hanging_socket() -> tuple[int, threading.Event, threading.Thread, socket.socket, list[socket.socket]]:
@@ -342,7 +397,7 @@ def main() -> None:
 
 ## 1. Dual-Worker Shared Rate Limit & Circuit Breaker Proof
 
-Two `uvicorn` workers (`127.0.0.1:8001` and `127.0.0.1:8002`) with mocked Meta API, 40 alternating `/frame` requests for the same `X-User-Id`, followed by 3 injected Meta `500` responses on worker A (`8001`) and 1 `/frame` check on worker B (`8002`).
+Two `uvicorn` workers (`127.0.0.1:8001` and `127.0.0.1:8002`) with mocked Meta API, 40 concurrent alternating `/frame` requests for the same `X-User-Id` (burst fails if `elapsed_s > 1.0`), followed by 3 injected Meta `500` responses on worker A (`8001`) and 1 `/frame` check on worker B (`8002`).
 
 | Mode | Requests Sent | Admitted (`200`) | Rate-Limited (`429`) | Elapsed (s) | Worker B Circuit Open After Worker A Faults |
 |---|---:|---:|---:|---:|---|

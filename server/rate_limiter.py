@@ -62,8 +62,11 @@ class RateLimiter:
 
     def _init_db(self) -> None:
         """Initialize SQLite database with WAL mode and prune old entries."""
-        self._conn = sqlite3.connect(self.db_path, check_same_thread=False, timeout=5.0)
-        self._conn.execute("PRAGMA journal_mode=WAL")
+        self._conn = sqlite3.connect(self.db_path, check_same_thread=False, timeout=15.0)
+        try:
+            self._conn.execute("PRAGMA journal_mode=WAL")
+        except sqlite3.OperationalError as exc:
+            logger.warning("Rate limiter: WAL mode failed (%s); continuing with default mode", exc)
         self._conn.execute("PRAGMA synchronous=NORMAL")
         self._conn.execute("""
             CREATE TABLE IF NOT EXISTS rate_limits (
@@ -79,7 +82,10 @@ class RateLimiter:
         self._conn.commit()
 
         # Prune rows older than 24h
-        self._prune_old_entries()
+        try:
+            self._prune_old_entries()
+        except sqlite3.OperationalError as exc:
+            logger.warning("Rate limiter: prune skipped due to SQLite lock (%s)", exc)
 
     def _get_conn(self) -> sqlite3.Connection:
         """Get the shared connection."""

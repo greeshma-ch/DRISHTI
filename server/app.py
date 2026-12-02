@@ -47,10 +47,16 @@ SPEND_LOG = Path("eval/spend.jsonl")
 @app.on_event("startup")
 async def startup_event() -> None:
     """Initialize state backend, rate limiter, and load spend total on startup."""
-    init_state_backend()
+    try:
+        init_state_backend()
+    except Exception as exc:
+        logger.warning("State backend init failed (%s); continuing with MemoryBackend", exc)
     init_rate_limiter()
     # Load spend total into memory and seed Redis (SET NX) if configured
-    get_total_spend()
+    try:
+        get_total_spend()
+    except Exception as exc:
+        logger.warning("Spend guard startup load failed (%s); continuing with $0.00", exc)
 
 
 @app.get("/health")
