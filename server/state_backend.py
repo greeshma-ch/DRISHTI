@@ -244,8 +244,14 @@ class RedisBackend:
         async_client: aioredis.Redis | None = None,
         sync_client: redis.Redis | None = None,
         fallback: MemoryBackend | None = None,
+        timeout_sec: float | None = None,
     ) -> None:
         self.redis_url = redis_url
+        self._timeout_sec = (
+            timeout_sec
+            if timeout_sec is not None
+            else (settings.REDIS_TIMEOUT_MS / 1000.0)
+        )
         self._fallback = fallback or MemoryBackend()
         self._injected_async_client = async_client is not None
         self._async_client = async_client
@@ -254,8 +260,8 @@ class RedisBackend:
         ] = weakref.WeakKeyDictionary()
         self._sync_client = sync_client or redis.Redis.from_url(
             redis_url,
-            socket_connect_timeout=REDIS_CONNECT_TIMEOUT_SEC,
-            socket_timeout=REDIS_READ_TIMEOUT_SEC,
+            socket_connect_timeout=self._timeout_sec,
+            socket_timeout=self._timeout_sec,
             retry_on_timeout=False,
             decode_responses=True,
         )
@@ -276,8 +282,8 @@ class RedisBackend:
         if cached is None:
             client = aioredis.Redis.from_url(
                 self.redis_url,
-                socket_connect_timeout=REDIS_CONNECT_TIMEOUT_SEC,
-                socket_timeout=REDIS_READ_TIMEOUT_SEC,
+                socket_connect_timeout=self._timeout_sec,
+                socket_timeout=self._timeout_sec,
                 retry_on_timeout=False,
                 decode_responses=True,
             )

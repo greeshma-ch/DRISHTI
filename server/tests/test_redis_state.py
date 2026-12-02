@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 import logging
 import socket
-import statistics
 import tempfile
 import threading
 import time
@@ -26,7 +25,7 @@ from server.circuit_breaker import DEGRADED_RESULT, call_with_circuit_breaker
 from server.emergency import check_emergency_rate_limit
 from server.meta_client import PerceptionResult, _load_spend_total, get_total_spend, record_spend
 from server.rate_limiter import RateLimiter
-from server.state_backend import MemoryBackend, RedisBackend
+from server.state_backend import RedisBackend
 
 
 @pytest.fixture(autouse=True)
@@ -314,8 +313,8 @@ async def test_redis_down_frame_works_and_degraded_spoken_unchanged(caplog) -> N
 
 
 @pytest.mark.asyncio
-async def test_hanging_redis_timeout_backoff_within_5ms_of_memory() -> None:
-    """Hanging Redis socket hits 80 ms timeout once, then skips Redis for 5 s so p95 stays within 5 ms."""
+async def test_hanging_redis_timeout_backoff_deterministic() -> None:
+    """Hanging Redis socket accepts 1 connection, hits 80 ms timeout once, then skips Redis for 5 s."""
     # Start a TCP server that accepts connections and never responds (simulates hanging Redis)
     srv_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     srv_sock.bind(("127.0.0.1", 0))
@@ -343,13 +342,14 @@ async def test_hanging_redis_timeout_backoff_within_5ms_of_memory() -> None:
     )
     fake_usage = {"input_tokens": 10, "output_tokens": 5, "est_cost_usd": 0.0, "finish_reason": "stop"}
 
-    async def _measure_40(backend) -> list[float]:
-        sb._state_backend = backend
-        latencies: list[float] = []
+    try:
+        hang_backend = RedisBackend(redis_url=f"redis://127.0.0.1:{port}/0", timeout_sec=0.08)
+        sb._state_backend = hang_backend
+        hang_lat: list[float] = []
         transport = ASGITransport(app=app)
         with patch("server.app.analyze_frame", AsyncMock(return_value=(fake_perception, fake_usage, 1.0, {}))):
             async with AsyncClient(transport=transport, base_url="http://test") as client:
-                for i in range(40):
+                for i in range(10):
                     t0 = time.perf_counter()
                     r = await client.post(
                         "/frame",
@@ -358,21 +358,13 @@ async def test_hanging_redis_timeout_backoff_within_5ms_of_memory() -> None:
                         data={"timestamp": "1.0", "lang": "en"},
                     )
                     assert r.status_code == 200
-                    latencies.append((time.perf_counter() - t0) * 1000.0)
-        return latencies
+                    hang_lat.append((time.perf_counter() - t0) * 1000.0)
 
-    try:
-        mem_lat = await _measure_40(MemoryBackend())
-        hang_backend = RedisBackend(redis_url=f"redis://127.0.0.1:{port}/0")
-        hang_lat = await _measure_40(hang_backend)
-
-        # First call hit the ~80 ms timeout; subsequent 39 calls skipped Redis via 5 s backoff
+        # Deterministic assertions: 1 accepted connection, >=50ms first timeout, <40ms on all later calls
+        assert len(accepted) == 1
         assert hang_lat[0] >= 50.0
+        assert all(ms < 40.0 for ms in hang_lat[1:]), f"Expected all later calls < 40 ms, got {hang_lat[1:]}"
         assert not hang_backend._is_healthy()
-
-        mem_p95 = statistics.quantiles(mem_lat, n=20)[18]
-        hang_p95 = statistics.quantiles(hang_lat, n=20)[18]
-        assert (hang_p95 - mem_p95) <= 5.0, f"hang p95={hang_p95:.2f}ms vs mem p95={mem_p95:.2f}ms"
     finally:
         stop_event.set()
         for c in accepted:

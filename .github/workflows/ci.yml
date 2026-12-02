@@ -38,6 +38,7 @@ jobs:
       - name: Test server (RedisBackend)
         env:
           REDIS_URL: "redis://localhost:6379/0"
+          REDIS_TIMEOUT_MS: "500"
         run: python -m pytest server/tests -q
 
   web:

@@ -132,8 +132,9 @@ docker compose up -d redis
 
 Set `REDIS_URL=redis://localhost:6379/0` in `.env` before starting uvicorn.
 Redis calls use 80 ms connect/read timeouts with no retries on the hot path; if
-Redis is unreachable, the server logs once per 30 s, backs off for 5 s, and
-falls back to `MemoryBackend` (emergency rate limits fail open).
+Redis is unreachable or times out, the server logs once per 30 s, backs off for
+5 s, and that worker uses its own independent in-process bucket (`MemoryBackend`)
+until Redis recovers (emergency rate limits fail open).
 
 ### 3. Start the web app
 
