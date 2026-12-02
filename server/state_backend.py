@@ -567,6 +567,7 @@ def init_state_backend(
             redis_url=url or "redis://localhost:6379/0",
             async_client=async_client,
             sync_client=sync_client,
+            timeout_sec=settings.REDIS_TIMEOUT_MS / 1000.0,
         )
     else:
         _state_backend = MemoryBackend()

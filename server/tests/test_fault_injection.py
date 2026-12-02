@@ -218,9 +218,22 @@ async def test_circuit_breaker_open_returns_degraded() -> None:
     assert call_count == 0  # Meta API not called
 
 
+@pytest.fixture
+def memory_backend():
+    """Force MemoryBackend for tests asserting exact local SQLite rate-limiter counts."""
+    import server.state_backend as sb
+
+    prev = sb._state_backend
+    sb._state_backend = sb.MemoryBackend()
+    try:
+        yield sb._state_backend
+    finally:
+        sb._state_backend = prev
+
+
 # Test 7: Our own 429 (rate limiter) -> Vision limited (client handles Retry-After)
 @pytest.mark.asyncio
-async def test_rate_limiter_429_returns_degraded() -> None:
+async def test_rate_limiter_429_returns_degraded(memory_backend) -> None:
     """Rate limiter 429 -> degraded result with retry_after."""
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://test") as client:

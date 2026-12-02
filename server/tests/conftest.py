@@ -11,17 +11,16 @@ from server.config import settings
 
 @pytest.fixture(autouse=True)
 def reset_redis_between_tests():
-    """Flush live Redis DB and warm connection/Lua scripts before each test when REDIS_URL is set."""
+    """Rebuild state backend with 500 ms test timeout, flush Redis DB, and warm Lua scripts."""
     if settings.REDIS_URL:
         settings.REDIS_TIMEOUT_MS = 500.0
-        if isinstance(sb._state_backend, sb.RedisBackend):
-            sb._state_backend._timeout_sec = 0.5
-            sb._state_backend.reset_health()
+        sb.init_state_backend(redis_url=settings.REDIS_URL)
+        timeout_sec = settings.REDIS_TIMEOUT_MS / 1000.0
         try:
             r = redis.Redis.from_url(
                 settings.REDIS_URL,
-                socket_connect_timeout=0.5,
-                socket_timeout=0.5,
+                socket_connect_timeout=timeout_sec,
+                socket_timeout=timeout_sec,
                 decode_responses=True,
             )
             r.flushdb()

@@ -371,3 +371,18 @@ async def test_hanging_redis_timeout_backoff_deterministic() -> None:
             c.close()
         srv_sock.close()
         t.join(timeout=1.0)
+
+
+@pytest.mark.asyncio
+async def test_redis_timeout_ms_override_reaches_clients(monkeypatch) -> None:
+    """Setting REDIS_TIMEOUT_MS=500 configures 0.5s socket_timeout on both sync and async clients."""
+    from server.config import settings
+
+    monkeypatch.setattr(settings, "REDIS_TIMEOUT_MS", 500.0)
+    backend = sb.init_state_backend(redis_url="redis://localhost:6379/0")
+    assert isinstance(backend, RedisBackend)
+    async_client, _ = backend._get_async()
+    assert backend._sync_client.connection_pool.connection_kwargs["socket_timeout"] == 0.5
+    assert backend._sync_client.connection_pool.connection_kwargs["socket_connect_timeout"] == 0.5
+    assert async_client.connection_pool.connection_kwargs["socket_timeout"] == 0.5
+    assert async_client.connection_pool.connection_kwargs["socket_connect_timeout"] == 0.5
